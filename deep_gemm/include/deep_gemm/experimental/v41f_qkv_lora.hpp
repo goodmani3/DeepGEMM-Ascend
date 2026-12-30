@@ -4,15 +4,17 @@
 
 namespace deep_gemm::experimental {
 
-// Pack Phase 1 (AIC + AIV) and shared scalars into Line 0 (0..63B), Phase 2 AIC + AIV0 into Line 1, then AIV1.
+// Keep field order in sync with the host launch and device structured binding.
 struct QKVLoRAArgs {
-    DG_GM_PTR(float8_e4m3_t) x; DG_GM_PTR(int16_t) x_sf; DG_GM_PTR(float8_e4m3_t) wa; DG_GM_PTR(int16_t) wa_sf;
+    DG_GM_PTR(float8_e4m3_t) x; DG_GM_PTR(int16_t) x_sf; DG_GM_PTR(bfloat16_t) x_bf16;
+    DG_GM_PTR(float8_e4m3_t) wa; DG_GM_PTR(int16_t) wa_sf;
     DG_GM_PTR(bfloat16_t) qkv; DG_GM_PTR(float8_e4m3_t) wb;
     uint32_t shape_m, x_sf_stride; float eps_hi, eps_lo;
     DG_GM_PTR(float8_e4m3_t) qa; DG_GM_PTR(int16_t) qa_sf; DG_GM_PTR(int16_t) wb_sf;
     DG_GM_PTR(bfloat16_t) q; DG_GM_PTR(bfloat16_t) qw; DG_GM_PTR(bfloat16_t) kw;
-    DG_GM_PTR(float) cos_sin; DG_GM_PTR(int32_t) positions; DG_GM_PTR(int32_t) slots; DG_GM_PTR(uint8_t) cache;
-    uint32_t num_slots, cache_block_size, cache_page_stride_bytes;
+    DG_GM_PTR(float) cos; DG_GM_PTR(float) sin; DG_GM_PTR(int32_t) slots; DG_GM_PTR(uint8_t) cache;
+    DG_GM_PTR(uint8_t) rows; DG_GM_PTR(bfloat16_t) qr;
+    uint32_t num_slots, cache_block_size, cache_page_stride_bytes, slots_is_int64;
 };
 
 } // namespace deep_gemm::experimental
@@ -25,10 +27,16 @@ struct QKVLoRAArgs {
 namespace deep_gemm::experimental {
 
 inline constexpr uint32_t kHidden = 5120, kQLoraDim = 1280, kKVLatentDim = 512, kRopeDim = 64, kQKVDim = kQLoraDim + kKVLatentDim;
-inline constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / MX_SF_DIVISOR * sizeof(uint16_t);
+// CANN V4.1 packed KV cache ABI: 512 FP8 bytes followed by one BF16 scale per
+// MX32 group (16 scales -> 32 bytes), giving a 544-byte slot.
+inline constexpr uint32_t kKVScaleGroups = kKVLatentDim / (MX_SF_DIVISOR / 2);
+inline constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVScaleGroups * sizeof(uint16_t);
+static_assert(kKVCacheSlotBytes == 544 and aligned(kKVCacheSlotBytes, kDataBlockBytes) == kKVCacheSlotBytes);
 
 inline constexpr uint32_t kWeightFreeEventBase = 0, kWeightReadyEventBase = 4;
-inline constexpr uint32_t kWeightDrainEvent = 8, kQFirstReadyEvent = 13, kQReadyEvent = 14, kQKVReadyEvent = 15;
+inline constexpr uint32_t kWeightDrainEvent = 8, kQRopeReadyEvent = 9;
+inline constexpr uint32_t kXQuantReadyEvent = 10;
+inline constexpr uint32_t kQFirstReadyEvent = 13, kQReadyEvent = 14, kQKVReadyEvent = 15;
 
 inline constexpr PipeEvent<PIPE_MTE2, PIPE_V> kRawFull{0}, kTransformFull{6};
 inline constexpr PipeEvent<PIPE_V, PIPE_MTE2> kRawEmpty{0};
@@ -48,12 +56,13 @@ struct TransformLayout {
     static constexpr ub_ptr<float> kRMSScale{kNumRows, kVectorLenB32, kNormWeight.offset(1)};
     static constexpr ub_ptr<float8_e4m3_t> kOutput{kIsQ ? kNumRows + 1 : kNumRows, kOutputStride, kRMSScale.offset(1)};
     static constexpr ub_ptr<uint16_t> kSF{kLatentDim / MX_SF_DIVISOR, kNumRows, kOutput.offset(1)};
-    static constexpr ub_ptr<float> kCosSin{kNumRows, kRopeDim, kOutput.offset(1)};
+    static constexpr ub_ptr<float> kCosSin{kNumRows, 2 * kRopeDim, kOutput.offset(1)};
     static constexpr ub_ptr<int32_t> kMetadata{2, kNumRows, kCosSin.offset(1)};
     static constexpr uint32_t kEnd = kIsQ ? kSF.offset(1) : kMetadata.offset(1);
 };
 
-// Apply RoPE to the last 64 KV channels [448..511] within the 128-element tail vector [384..511]
+// Apply RoPE to the last 64 KV channels [448..511] within the 128-element tail vector [384..511].
+// cos_sin points to one row [64 cos values, 64 sin values] taken directly from CANN metadata.
 __simd_callee__ inline void rope(__ubuf__ bfloat16_t* input, __ubuf__ float* cos_sin) {
     constexpr uint32_t kVectorLenB16 = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     constexpr uint32_t kTailOffset = kKVLatentDim - kVectorLenB16, kNumRopePairs = kRopeDim / 2;
@@ -63,21 +72,23 @@ __simd_callee__ inline void rope(__ubuf__ bfloat16_t* input, __ubuf__ float* cos
     // Unpack 64 pairs: even[i] = x_{2i}, odd[i] = x_{2i+1} for i in [0, 64)
     vector_bfloat16_t source;
     vector_uint16_t result_low, result_high;
-    vector_float even, odd, angles, cosine, sine, negative_sine, rotated_even, rotated_odd;
+    vector_float even, odd, angles_cos, angles_sin, cosine, sine, negative_sine, rotated_even, rotated_odd;
     asc_loadalign(source, input + kTailOffset);
     asc_bfloat162float(even, source, mask_b16);
     asc_bfloat162float_v2(odd, source, mask_b16);
 
     // Rotate pair i (p = i % 32): (x_{2i} * cos_p - x_{2i+1} * sin_p, x_{2i+1} * cos_p + x_{2i} * sin_p)
-    asc_loadalign(angles, cos_sin);
+    asc_loadalign(angles_cos, cos_sin);
+    asc_loadalign(angles_sin, cos_sin + kRopeDim);
     vector_int32_t lane;
     vector_uint32_t index, index_mask;
     asc_arange(lane, int32_t(0));
     asc_duplicate_scalar(index_mask, uint32_t(kNumRopePairs - 1), mask);
     asc_and(index, reinterpret_cast<vector_uint32_t&>(lane), index_mask, mask);
-    asc_gather(cosine, angles, index);
-    asc_add_scalar(index, index, uint32_t(kNumRopePairs), mask);
-    asc_gather(sine, angles, index);
+    // CANN cos/sin rows repeat each angle for interleaved pairs: pick even columns 2*p.
+    asc_shiftleft_scalar(index, index, 1, mask);
+    asc_gather(cosine, angles_cos, index);
+    asc_gather(sine, angles_sin, index);
     asc_mul_scalar(negative_sine, sine, -1.0f, mask);
     asc_mul(rotated_even, odd, negative_sine, mask);
     asc_mula(rotated_even, even, cosine, mask);
@@ -94,8 +105,52 @@ __simd_callee__ inline void rope(__ubuf__ bfloat16_t* input, __ubuf__ float* cos
     asc_storealign(input + kTailOffset, source, mask_b16);
 }
 
-// Normalize a BF16 row slice, apply KV RoPE and quantize to FP8
-template <uint32_t BLOCK_H>
+// Apply interleaved RoPE to one 64-element Q head tail. `input` points to a
+// 128-BF16 UB row whose first 64 elements hold the tail; only those 64 are kept.
+__simd_callee__ inline void rope_q64(__ubuf__ bfloat16_t* input, __ubuf__ float* cos_sin) {
+    constexpr uint32_t kNumRopePairs = kRopeDim / 2;
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t source;
+    vector_uint16_t result_low, result_high;
+    vector_float even, odd, angles_cos, angles_sin, cosine, sine, negative_sine, rotated_even, rotated_odd;
+    asc_loadalign(source, input);
+    asc_bfloat162float(even, source, mask_b16);
+    asc_bfloat162float_v2(odd, source, mask_b16);
+    asc_loadalign(angles_cos, cos_sin);
+    asc_loadalign(angles_sin, cos_sin + kRopeDim);
+    vector_int32_t lane;
+    vector_uint32_t index, index_mask;
+    asc_arange(lane, int32_t(0));
+    asc_duplicate_scalar(index_mask, uint32_t(kNumRopePairs - 1), mask);
+    asc_and(index, reinterpret_cast<vector_uint32_t&>(lane), index_mask, mask);
+    asc_shiftleft_scalar(index, index, 1, mask);
+    asc_gather(cosine, angles_cos, index);
+    asc_gather(sine, angles_sin, index);
+    asc_mul_scalar(negative_sine, sine, -1.0f, mask);
+    asc_mul(rotated_even, odd, negative_sine, mask);
+    asc_mula(rotated_even, even, cosine, mask);
+    asc_mul(rotated_odd, odd, cosine, mask);
+    asc_mula(rotated_odd, even, sine, mask);
+    asc_float2bfloat16_rn_sat(reinterpret_cast<vector_bfloat16_t&>(result_low), rotated_even, mask_b16);
+    asc_float2bfloat16_rn_sat_v2(reinterpret_cast<vector_bfloat16_t&>(result_high), rotated_odd, mask_b16);
+    asc_or(reinterpret_cast<vector_uint16_t&>(source), result_low, result_high, mask_b16);
+    asc_storealign(input, source, mask_b16);
+}
+
+// Apply interleaved RoPE to the last 64 channels of each 512-wide Q head.
+__simd_vf__ inline void vf_q_rope64(__ubuf__ bfloat16_t* q_rows, __ubuf__ float* table, uint16_t num_rows) {
+    for (uint16_t row_idx = 0; row_idx < num_rows; ++ row_idx)
+        rope_q64(q_rows + uint32_t(row_idx) * 128, table + uint32_t(row_idx) * (2 * kRopeDim));
+}
+
+// Normalize a BF16 row slice, apply KV RoPE and quantize to FP8.
+// kBF16CacheScale writes one BF16 scale per MX32 group, matching the CANN V4.1
+// KV cache ABI; otherwise the packed UE8M0 int16 pair format is kept for Q-A.
+// kStoreNormalized writes the BF16 normalized row back into the UB input slice
+// so the caller can emit the normalized qr representation for non-reuse layers.
+template <uint32_t BLOCK_H, bool kBF16CacheScale = false, bool kStoreNormalized = false,
+          bool kInputOnly = false>
 __simd_callee__ inline void norm_quant_row(
     __ubuf__ bfloat16_t* input, __ubuf__ float* rms_scale_ptr, __ubuf__ bfloat16_t* weight,
     __ubuf__ float8_e4m3_t* output, __ubuf__ uint16_t* output_sf, uint16_t sf_offset,
@@ -110,7 +165,8 @@ __simd_callee__ inline void norm_quant_row(
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
 
     vector_float rms_scale;
-    asc_loadalign_brc(rms_scale, rms_scale_ptr);
+    if constexpr (not kInputOnly)
+        asc_loadalign_brc(rms_scale, rms_scale_ptr);
 
     // Map lane g in [0, BLOCK_H / 32) to MX32 group g: h_pair_idx = g / 8, quant_block_idx_in_pair = g % 8
     vector_uint16_t lane_idx, quant_block_idx_in_pair, h_pair_idx, index_mask, abs_bits_mask, quant_abs_max;
@@ -127,25 +183,35 @@ __simd_callee__ inline void norm_quant_row(
     for (uint32_t h_idx = 0; h_idx < BLOCK_H; h_idx += 2 * kVectorLenB16) {
         auto& normalized = normalized_bf16[h_idx / (2 * kVectorLenB16)];
         auto& normalized_u16 = reinterpret_cast<vector_uint16_t(&)[2]>(normalized);
-        vector_bfloat16_t input_pair[2], weight_pair[2];
-        asc_loadalign_deintlv(input_pair[0], input_pair[1], input + h_idx);
-        asc_loadalign_deintlv(weight_pair[0], weight_pair[1], weight + h_idx);
-        #pragma unroll
-        for (uint32_t parity_idx = 0; parity_idx < 2; ++ parity_idx) {
-            vector_float val_low, val_high, weight_low, weight_high;
-            vector_uint16_t result_low, result_high;
-            asc_bfloat162float(val_low, input_pair[parity_idx], mask_b16);
-            asc_bfloat162float_v2(val_high, input_pair[parity_idx], mask_b16);
-            asc_bfloat162float(weight_low, weight_pair[parity_idx], mask_b16);
-            asc_bfloat162float_v2(weight_high, weight_pair[parity_idx], mask_b16);
+        if constexpr (kInputOnly) {
+            // X is already BF16. Reuse MX32 reduction and packing without an identity RMSNorm.
+            static_assert(not kStoreNormalized and not kBF16CacheScale and BLOCK_H != kKVLatentDim);
+            asc_loadalign_deintlv(normalized[0], normalized[1], input + h_idx);
+        } else {
+            vector_bfloat16_t input_pair[2], weight_pair[2];
+            asc_loadalign_deintlv(input_pair[0], input_pair[1], input + h_idx);
+            asc_loadalign_deintlv(weight_pair[0], weight_pair[1], weight + h_idx);
+            #pragma unroll
+            for (uint32_t parity_idx = 0; parity_idx < 2; ++ parity_idx) {
+                vector_float val_low, val_high, weight_low, weight_high;
+                vector_uint16_t result_low, result_high;
+                asc_bfloat162float(val_low, input_pair[parity_idx], mask_b16);
+                asc_bfloat162float_v2(val_high, input_pair[parity_idx], mask_b16);
+                asc_bfloat162float(weight_low, weight_pair[parity_idx], mask_b16);
+                asc_bfloat162float_v2(weight_high, weight_pair[parity_idx], mask_b16);
 
-            asc_mul(val_low, val_low, rms_scale, mask_b32);
-            asc_mul(val_low, val_low, weight_low, mask_b32);
-            asc_mul(val_high, val_high, rms_scale, mask_b32);
-            asc_mul(val_high, val_high, weight_high, mask_b32);
-            asc_float2bfloat16_rn_sat(reinterpret_cast<vector_bfloat16_t&>(result_low), val_low, mask_b16);
-            asc_float2bfloat16_rn_sat_v2(reinterpret_cast<vector_bfloat16_t&>(result_high), val_high, mask_b16);
-            asc_or(normalized_u16[parity_idx], result_low, result_high, mask_b16);
+                asc_mul(val_low, val_low, rms_scale, mask_b32);
+                asc_mul(val_low, val_low, weight_low, mask_b32);
+                asc_mul(val_high, val_high, rms_scale, mask_b32);
+                asc_mul(val_high, val_high, weight_high, mask_b32);
+                asc_float2bfloat16_rn_sat(reinterpret_cast<vector_bfloat16_t&>(result_low), val_low, mask_b16);
+                asc_float2bfloat16_rn_sat_v2(reinterpret_cast<vector_bfloat16_t&>(result_high), val_high, mask_b16);
+                asc_or(normalized_u16[parity_idx], result_low, result_high, mask_b16);
+            }
+
+            if constexpr (kStoreNormalized) {
+                asc_storealign_intlv(input + h_idx, normalized[0], normalized[1]);
+            }
         }
 
         // Round to BF16 before RoPE, preserving the original tail layout and arithmetic
@@ -171,21 +237,56 @@ __simd_callee__ inline void norm_quant_row(
         asc_select(quant_abs_max, pair_abs_max_broadcast, quant_abs_max, h_pair_mask_b16);
     }
 
-    // Derive UE8M0 exponent E_g = ceil(log2(max_g / 448)) + 127 and inverse scale 2^(127 - E_g)
     vector_uint16_t scale_exponent = quant_abs_max;
     vector_bfloat16_t inverse_scale_table;
-    math::get_ue8m0_sf_exp<float8_e4m3_t>(scale_exponent);
-    math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
+    if constexpr (not kBF16CacheScale) {
+        // X and normalized QR feed MXFP8 linears. Use the BF16 biased exponent minus 8, clamped at zero.
+        // Reserve 255 for a group containing an infinity or NaN.
+        vector_bool nonfinite;
+        vector_uint16_t special;
+        asc_shiftright_scalar(scale_exponent, quant_abs_max, uint16_t(7), mask_b16);
+        asc_eq_scalar(nonfinite, scale_exponent, uint16_t(255), mask_b16);
+        asc_max_scalar(scale_exponent, scale_exponent, uint16_t(8), mask_b16);
+        asc_add_scalar(scale_exponent, scale_exponent, uint16_t(-8), mask_b16);
+        math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
+        asc_duplicate_scalar(special, uint16_t(255), mask_b16);
+        asc_select(scale_exponent, special, scale_exponent, nonfinite);
+    } else {
+        // Window KV follows kv_compress_epilog_v2(round_scale=true). For finite BF16
+        // maxima this rounds max(amax, 1e-4) / 448 up to a power of two (minimum 2^-22).
+        math::get_ue8m0_sf_exp<float8_e4m3_t>(scale_exponent);
+        math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
+    }
 
-    // Pack adjacent group exponents into uint16: packed_sf[p] = E_{2p} | (E_{2p+1} << 8)
-    vector_uint8_t packed_sf;
-    asc_pack_to_low(packed_sf, scale_exponent);
     vector_int16_t sf_idx;
     asc_arange(sf_idx, int16_t(0));
     asc_add_scalar(sf_idx, sf_idx, int16_t(sf_offset), mask_b16);
-    uint32_t num_sf_pairs = BLOCK_H / MX_SF_DIVISOR;
-    const auto sf_pair_mask_b16 = asc_update_mask_b16(num_sf_pairs);
-    asc_scatter(output_sf, reinterpret_cast<vector_uint16_t&>(packed_sf), reinterpret_cast<vector_uint16_t&>(sf_idx), sf_pair_mask_b16);
+    if constexpr (kBF16CacheScale) {
+        static_assert(BLOCK_H == kKVLatentDim and kKVScaleGroups == kKVLatentDim / kQuantBlockH);
+        // Expand each UE8M0 exponent E into its BF16 bit pattern:
+        // E in [1, 254] -> E << 7, E == 0 -> 0x0040 (subnormal), E == 255 -> 0x7FC0.
+        vector_uint16_t bf16_bits, special_bits;
+        asc_shiftleft_scalar(bf16_bits, scale_exponent, uint16_t(7), mask_b16);
+        vector_bool is_special;
+        asc_eq_scalar(is_special, scale_exponent, uint16_t(0), mask_b16);
+        asc_duplicate_scalar(special_bits, uint16_t(0x0040), mask_b16);
+        asc_select(bf16_bits, special_bits, bf16_bits, is_special);
+        asc_eq_scalar(is_special, scale_exponent, uint16_t(255), mask_b16);
+        asc_duplicate_scalar(special_bits, uint16_t(0x7FC0), mask_b16);
+        asc_select(bf16_bits, special_bits, bf16_bits, is_special);
+
+        // Write all 16 BF16 scales (32 bytes) directly after the 512-byte payload.
+        uint32_t num_bf16_scales = kKVScaleGroups;
+        const auto sf_mask_b16 = asc_update_mask_b16(num_bf16_scales);
+        asc_scatter(output_sf, bf16_bits, reinterpret_cast<vector_uint16_t&>(sf_idx), sf_mask_b16);
+    } else {
+        // Pack adjacent group exponents into uint16: packed_sf[p] = E_{2p} | (E_{2p+1} << 8)
+        vector_uint8_t packed_sf;
+        asc_pack_to_low(packed_sf, scale_exponent);
+        uint32_t num_sf_pairs = BLOCK_H / MX_SF_DIVISOR;
+        const auto sf_pair_mask_b16 = asc_update_mask_b16(num_sf_pairs);
+        asc_scatter(output_sf, reinterpret_cast<vector_uint16_t&>(packed_sf), reinterpret_cast<vector_uint16_t&>(sf_idx), sf_pair_mask_b16);
+    }
 
     // Map lane l to its MX32 group: g = h_idx / 32 + l / 16
     vector_uint16_t inverse_scale_base_idx;
@@ -207,6 +308,14 @@ __simd_callee__ inline void norm_quant_row(
         asc_bfloat162float_v2(y[2], scaled_even, mask_b16);
         asc_bfloat162float_v2(y[3], scaled_odd, mask_b16);
 
+        if constexpr (not kBF16CacheScale) {
+            // The floor-based MX exponent permits magnitudes up to 512 before E4M3 saturation.
+            #pragma unroll
+            for (uint32_t lane = 0; lane < 4; ++lane) {
+                asc_max_scalar(y[lane], y[lane], -448.0f, mask_b32);
+                asc_min_scalar(y[lane], y[lane], 448.0f, mask_b32);
+            }
+        }
         vector_fp8_e4m3fn_t fp8[4];
         auto& fp8_u8 = reinterpret_cast<vector_uint8_t(&)[4]>(fp8);
         vector_uint8_t packed;
@@ -221,6 +330,54 @@ __simd_callee__ inline void norm_quant_row(
             asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(output + h_idx * pitch_rows), packed, pitch_rows, 0, mask_b8);
         else
             asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(output + h_idx), packed, mask_b8);
+    }
+}
+
+// Split each token into five independent tiles. Each tile writes one aligned
+// 32-byte scale block, so adjacent AIVs never update the same block.
+struct XQuantLayout {
+    static constexpr uint32_t kCols = 1024, kTiles = kHidden / kCols;
+    static constexpr uint32_t kSfCols = kCols / MX_SF_DIVISOR;
+    static constexpr ub_ptr<bfloat16_t> kInput{1, kCols};
+    static constexpr ub_ptr<float8_e4m3_t> kOutput{1, kCols, kInput.offset(1)};
+    static constexpr ub_ptr<uint16_t> kSF{1, kSfCols, kOutput.offset(1)};
+    static_assert(kHidden % kCols == 0 and kSfCols * sizeof(int16_t) == kDataBlockBytes);
+    static_assert(kSF.offset(1) <= UBSizeBytes);
+};
+
+__simd_vf__ inline void vf_quant_x_tile() {
+    using Layout = XQuantLayout;
+    norm_quant_row<Layout::kCols, false, false, true>(
+        reinterpret_cast<__ubuf__ bfloat16_t*>(Layout::kInput.addr), nullptr, nullptr,
+        reinterpret_cast<__ubuf__ float8_e4m3_t*>(Layout::kOutput.addr),
+        reinterpret_cast<__ubuf__ uint16_t*>(Layout::kSF.addr), 0, nullptr);
+}
+
+__aicore__ inline void quantize_bf16_x(
+    __gm__ bfloat16_t* x_bf16, __gm__ float8_e4m3_t* x_fp8,
+    __gm__ int16_t* x_sf, uint32_t shape_m, uint32_t core_idx, uint32_t subblock_idx
+) {
+    using Layout = XQuantLayout;
+    static_assert(kTransformFull.base < kNumPipeEvents and kTransformDone.base < kNumPipeEvents
+                  and kStoresDone.base < kNumPipeEvents);
+    const uint32_t aiv_id = core_idx * 2 + subblock_idx;
+    constexpr uint32_t kInputBytes = Layout::kCols * sizeof(bfloat16_t);
+    // Drain each event before the next tile and before reusing UB for weight staging.
+    for (uint32_t tile = aiv_id; tile < shape_m * Layout::kTiles; tile += kNumAICores * 2) {
+        const uint64_t offset = uint64_t(tile) * Layout::kCols;
+        copy_gm_to_ub(Layout::kInput, x_bf16 + offset, 1, kInputBytes, kInputBytes, kInputBytes);
+        notify<PIPE_MTE2, PIPE_V>(kTransformFull);
+        wait<PIPE_MTE2, PIPE_V>(kTransformFull);
+        vf_quant_x_tile();
+        notify<PIPE_V, PIPE_MTE3>(kTransformDone);
+        wait<PIPE_V, PIPE_MTE3>(kTransformDone);
+        asc_copy_ub2gm_align(x_fp8 + offset, Layout::kOutput.ptr(), 1, Layout::kCols,
+                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+        asc_copy_ub2gm_align(x_sf + offset / MX_SF_DIVISOR,
+                             reinterpret_cast<__ubuf__ int16_t*>(Layout::kSF.ptr()), 1, kDataBlockBytes,
+                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+        notify<PIPE_MTE3, PIPE_MTE2>(kStoresDone);
+        wait<PIPE_MTE3, PIPE_MTE2>(kStoresDone);
     }
 }
 
@@ -313,7 +470,7 @@ __simd_callee__ inline vector_float rstd_from_sum(vector_float sum, float eps_hi
 }
 
 // Normalize and quantize Q/KV rows, supporting sliced Q K-block handoff
-template <bool kIsQ, uint32_t H_BEGIN = 0, uint32_t BLOCK_H = TransformLayout<kIsQ>::kLatentDim - H_BEGIN>
+template <bool kIsQ, uint32_t H_BEGIN = 0, uint32_t BLOCK_H = TransformLayout<kIsQ>::kLatentDim - H_BEGIN, bool kWriteQR = false>
 __simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_lo) {
     using Layout = TransformLayout<kIsQ>;
     auto input = reinterpret_cast<__ubuf__ bfloat16_t*>(Layout::kInput.addr);
@@ -356,14 +513,14 @@ __simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_
         if constexpr (kIsQ) {
             auto sf = reinterpret_cast<__ubuf__ uint16_t*>(Layout::kSF.addr);
             constexpr uint32_t kSFBase = Layout::kNumRows * (H_BEGIN / MX_SF_DIVISOR);
-            norm_quant_row<BLOCK_H>(
+            norm_quant_row<BLOCK_H, false, kWriteQR>(
                 row_input, row_scale, weight + H_BEGIN, output + H_BEGIN * pitch_rows + row_idx * kDataBlockBytes,
                 sf, kSFBase + row_idx * (BLOCK_H / MX_SF_DIVISOR), nullptr, pitch_rows);
         } else {
             auto cos_sin = reinterpret_cast<__ubuf__ float*>(Layout::kCosSin.addr);
             auto row_output = output + row_idx * Layout::kOutputStride;
             auto row_sf = reinterpret_cast<__ubuf__ uint16_t*>(row_output + kKVLatentDim);
-            norm_quant_row<kKVLatentDim>(row_input, row_scale, weight, row_output, row_sf, 0, cos_sin + row_idx * kRopeDim);
+            norm_quant_row<kKVLatentDim, true>(row_input, row_scale, weight, row_output, row_sf, 0, cos_sin + row_idx * (2 * kRopeDim));
         }
     }
 }
@@ -509,23 +666,18 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
     constexpr uint32_t kHalfN = Layout::kHalfN, kNumKBlocks = kQLoraDim / BLOCK_K;
     constexpr uint32_t kNumRawStages = Layout::kNumRawStages, kNumNZStages = Layout::kNumNZStages;
     constexpr uint32_t kNumNWaves = ceil_div(SHAPE_N, kNumAICores * BLOCK_N);
-    constexpr uint32_t kTailHalfN = SHAPE_N % (kNumAICores * BLOCK_N) / (2 * kNumAICores);
-    constexpr bool kHasTailWave = kTailHalfN != 0;
-    static_assert(not kHasTailWave or kSingleMBlock);
+    static_assert(SHAPE_N % (kNumAICores * BLOCK_N) == 0);
     constexpr auto ub_raw = Layout::kRaw, ub_nz = Layout::kNZ;
     constexpr l1_ptr<uint8_t> l1(BLOCK_N, BLOCK_K, BLOCK_M * kQLoraDim);
     const uint32_t core_idx = block_idx, subblock_idx = asc_get_sub_block_id();
     const uint32_t num_blocks = (kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M)) * kNumNWaves * kNumKBlocks;
 
-    const auto get_half_n = [&](uint32_t step_idx) __aicore__ {
-        return kHasTailWave and step_idx >= (kNumNWaves - 1) * kNumKBlocks ? kTailHalfN : kHalfN;
-    };
     const auto load = [&](uint32_t step_idx) __aicore__ {
-        const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
+        const uint32_t raw_stage_idx = step_idx % kNumRawStages;
         const uint32_t wave_idx = kSingleMBlock ? step_idx / kNumKBlocks : step_idx / kNumKBlocks % kNumNWaves;
-        const uint32_t n_idx = wave_idx * kNumAICores * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
+        const uint32_t n_idx = wave_idx * kNumAICores * BLOCK_N + (2 * core_idx + subblock_idx) * kHalfN;
         copy_gm_to_ub(ub_raw[raw_stage_idx], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K,
-                      half_n, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
+                      kHalfN, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
         notify<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
     };
 
@@ -535,14 +687,11 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
 
     // Repack weights and refill raw slots independently of L1 credits
     for (uint32_t step_idx = 1; step_idx < num_blocks; ++ step_idx) {
-        const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
+        const uint32_t raw_stage_idx = step_idx % kNumRawStages;
         const uint32_t nz_stage_idx = step_idx % kNumNZStages, l1_stage_idx = step_idx % kNumL1Stages;
         wait<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
         wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
-        if (not kHasTailWave or half_n == kHalfN)
-            vf_nd_to_nz<kHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
-        else
-            vf_nd_to_nz<kTailHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
+        vf_nd_to_nz<kHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
         notify<PIPE_V, PIPE_MTE2>(kRawEmpty, raw_stage_idx);
         notify<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
         if (step_idx + kNumRawStages < num_blocks) {
@@ -551,8 +700,8 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
         }
         wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
         wait_intra_block(PIPE_MTE3, subblock_idx, kWeightFreeEventBase + l1_stage_idx);
-        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * half_n * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
-                       half_n, 1, BLOCK_N - half_n);
+        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * kHalfN * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
+                       kHalfN, 1, kHalfN);
         set_intra_block(PIPE_MTE3, subblock_idx, kWeightReadyEventBase + l1_stage_idx);
         notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
     }
@@ -584,7 +733,7 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    const gm_ptr<int16_t, Major::MN> gm_sfa(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kShapeSFK);
+    const gm_ptr<int16_t, Major::K> gm_sfa(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf));
     const gm_ptr<int16_t, Major::MN> gm_sfb(SHAPE_N, reinterpret_cast<uintptr_t>(wa_sf), uint64_t(SHAPE_N) * kShapeSFK);
 
     // Partition L1 and L0 buffers for data, scales and accumulators
@@ -696,25 +845,26 @@ __aicore__ __forceinline__ void qkv_projection(
 }
 
 // Project the normalized and quantized Q latent representation
-template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock>
+template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock, bool kWriteQR>
 __aicore__ __forceinline__ void q_projection(
     __gm__ float8_e4m3_t* qa, __gm__ float8_e4m3_t* wb,
     __gm__ int16_t* qa_sf, __gm__ int16_t* wb_sf,
     __gm__ bfloat16_t* q, uint32_t shape_m,
     __gm__ bfloat16_t* qkv, __gm__ bfloat16_t* qw, __gm__ bfloat16_t* kw,
-    __gm__ float* cos_sin, __gm__ int32_t* positions, __gm__ int32_t* slots, __gm__ uint8_t* cache,
-    uint32_t num_slots, uint32_t cache_block_size, uint32_t cache_page_stride_bytes, float eps_hi, float eps_lo
+    __gm__ float* cos, __gm__ float* sin, __gm__ int32_t* slots, __gm__ uint8_t* cache, __gm__ uint8_t* rows,
+    __gm__ bfloat16_t* qr,
+    uint32_t num_slots, uint32_t cache_block_size, uint32_t cache_page_stride_bytes, uint32_t slots_is_int64,
+    float eps_hi, float eps_lo
 ) {
     static_assert(kSingleMBlock or BLOCK_M == 256);
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(shape_m, reinterpret_cast<uintptr_t>(qa));
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kQLoraDim, reinterpret_cast<uintptr_t>(wb));
+    static_assert(SHAPE_N % 512 == 0, "Q output width must be an integer number of 512-wide heads");
     const gm_ptr<bfloat16_t, Major::K> gm_d(SHAPE_N, reinterpret_cast<uintptr_t>(q));
-    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : (SHAPE_N == 32768 or kSingleMBlock ? 256 : 192);
-    constexpr uint32_t kTailN = SHAPE_N % (kNumAICores * BLOCK_N) / kNumAICores;
-    constexpr bool kHasTailWave = kTailN != 0;
+    static_assert(SHAPE_N == 8192 or SHAPE_N == 32768);
+    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 and SHAPE_N == 32768 ? 512 : 256;
     constexpr uint32_t BLOCK_K = 256, SHAPE_K = kQLoraDim, MAD_K = BLOCK_K / 2, kNumKBlocks = SHAPE_K / BLOCK_K;
-    constexpr uint32_t MAD_M = BLOCK_N == 192 ? BLOCK_M / 2 : BLOCK_M;
-    constexpr uint32_t MAD_N = BLOCK_N == 192 ? BLOCK_N : BLOCK_N / 2;
+    constexpr uint32_t MAD_M = BLOCK_M, MAD_N = BLOCK_N / 2;
     constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = 2;
     constexpr uint32_t kNumSFAStages = kSingleMBlock ? 1 : kNumL1SFStages;
     constexpr uint32_t kShapeSFK = SHAPE_K / MX_SF_DIVISOR;
@@ -774,8 +924,7 @@ __aicore__ __forceinline__ void q_projection(
         for (uint32_t m_idx = 0; m_idx < (kSingleMBlock ? BLOCK_M : shape_m); m_idx += BLOCK_M) {
             const uint32_t actual_m = kSingleMBlock ? shape_m : min(shape_m - m_idx, BLOCK_M), m_sf_stage_idx = m_idx / BLOCK_M % kNumSFAStages;
             for (uint32_t n_base = 0; n_base < SHAPE_N; n_base += kNumAICores * BLOCK_N, sf_stage_idx = (sf_stage_idx + 1) % kNumL1SFStages) {
-                const uint32_t tile_n = kHasTailWave and n_base + kNumAICores * BLOCK_N > SHAPE_N ? kTailN : BLOCK_N;
-                const uint32_t n_idx = n_base + core_idx * tile_n;
+                const uint32_t n_idx = n_base + core_idx * BLOCK_N;
                 const bool first_n = n_base == 0;
 
                 for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx) {
@@ -795,7 +944,8 @@ __aicore__ __forceinline__ void q_projection(
                         if (first_n)
                             copy_gm_to_l1_mx(l1_sfa[m_sf_stage_idx], gm_sfa_first.index(m_idx, 0), actual_m, kBlockSFK, kL2CtrlA);
                         if (m_idx > 0 or not first_n)
-                            copy_gm_to_l1_mx(l1_sfb[sf_stage_idx], gm_sfb.index(n_idx, 0), tile_n, kShapeSFK, kL2CtrlB);
+                            copy_gm_to_l1_mx(l1_sfb[sf_stage_idx], gm_sfb.index(n_idx, 0),
+                                             BLOCK_N, kShapeSFK, kL2CtrlB);
                         notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                     }
                     if (first_n and k_block_idx == 1) {
@@ -803,18 +953,13 @@ __aicore__ __forceinline__ void q_projection(
                         notify<PIPE_MTE2, PIPE_MTE1>(kRemainingSFFull);
                     }
 
-                    if (MAD_N == BLOCK_N or tile_n < BLOCK_N) {
-                        wait_intra_block(PIPE_MTE1, 0, kWeightReadyEventBase + l1_stage_idx);
-                        wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
-                    }
                     wait<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
                     for (uint32_t m_mad_idx = 0, cd_stage_idx = 0; m_mad_idx < actual_m; m_mad_idx += MAD_M) {
-                        for (uint32_t n_mad_idx = 0; n_mad_idx < tile_n; n_mad_idx += MAD_N, ++ cd_stage_idx) {
+                        for (uint32_t n_mad_idx = 0; n_mad_idx < BLOCK_N; n_mad_idx += MAD_N, ++ cd_stage_idx) {
                             // Wait for each subblock's weight half before its MAD
-                            if (MAD_N < BLOCK_N and tile_n == BLOCK_N)
-                                wait_intra_block(PIPE_MTE1, n_mad_idx / MAD_N, kWeightReadyEventBase + l1_stage_idx);
-                            const auto mad_m = min(actual_m - m_mad_idx, MAD_M), mad_n = min(tile_n, MAD_N);
+                            wait_intra_block(PIPE_MTE1, n_mad_idx / MAD_N, kWeightReadyEventBase + l1_stage_idx);
+                            const auto mad_m = min(actual_m - m_mad_idx, MAD_M), mad_n = MAD_N;
                             auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(mad_m, mad_n);
 
                             for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K; k_mad_idx += MAD_K, ++ l0_stage_idx) {
@@ -867,6 +1012,12 @@ __aicore__ __forceinline__ void q_projection(
         wait<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
         wait<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>(kL1Empty);
         wait<PIPE_MTE1, PIPE_MTE2, kNumL1SFStages>(kSFEmpty);
+        // Q GEMM stores are complete on PIPE_FIX; barrier all AICs so every AIV
+        // can redistribute the Q RoPE work globally across all 64 AIVs.
+        asc_sync_inter_arrive(PIPE_FIX, 3);
+        asc_sync_inter_wait(PIPE_FIX, 3);
+        set_intra_block(PIPE_FIX, 0, kQRopeReadyEvent);
+        set_intra_block(PIPE_FIX, 1, kQRopeReadyEvent);
     } else {
         // Split Q and KV normalization across the two AIV subblocks
         const uint32_t subblock_idx = asc_get_sub_block_id();
@@ -878,13 +1029,22 @@ __aicore__ __forceinline__ void q_projection(
             const auto metadata = Layout::kMetadata.ptr();
             const auto load_rope = [&](uint32_t row_base, uint32_t num_rows) __aicore__ {
                 if constexpr (not kIsQ) {
-                    asc_copy_gm2ub_align(metadata, positions + row_base, num_rows * sizeof(int32_t));
-                    asc_copy_gm2ub_align(metadata + kNumRows, slots + row_base, num_rows * sizeof(int32_t));
-                    notify<PIPE_MTE2, PIPE_S>(kMetadataFull);
-                    wait<PIPE_MTE2, PIPE_S>(kMetadataFull);
+                    if (num_slots != 0) {
+                        if (slots_is_int64) {
+                            const auto src = reinterpret_cast<__gm__ int64_t*>(slots) + row_base;
+                            asc_copy_gm2ub_align(metadata, reinterpret_cast<__gm__ int32_t*>(src),
+                                                 num_rows * 2 * sizeof(int32_t));
+                        } else {
+                            asc_copy_gm2ub_align(metadata, slots + row_base, num_rows * sizeof(int32_t));
+                        }
+                        notify<PIPE_MTE2, PIPE_S>(kMetadataFull);
+                        wait<PIPE_MTE2, PIPE_S>(kMetadataFull);
+                    }
                     for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
-                        const int32_t position = uint32_t(metadata[kNumRows + row_idx]) < num_slots ? metadata[row_idx] : 0;
-                        asc_copy_gm2ub_align(Layout::kCosSin.ptr() + row_idx * kRopeDim, cos_sin + uint64_t(position) * kRopeDim, kRopeDim * sizeof(float));
+                        const uint64_t token_idx = uint64_t(row_base + row_idx);
+                        auto row_table = Layout::kCosSin.ptr() + row_idx * (2 * kRopeDim);
+                        asc_copy_gm2ub_align(row_table, cos + token_idx * kRopeDim, kRopeDim * sizeof(float));
+                        asc_copy_gm2ub_align(row_table + kRopeDim, sin + token_idx * kRopeDim, kRopeDim * sizeof(float));
                     }
                 }
             };
@@ -933,25 +1093,41 @@ __aicore__ __forceinline__ void q_projection(
                         asc_copy_ub2gm_align(qa_sf + uint64_t(sf_begin) * shape_m + uint64_t(row_base) * slice_sf_k,
                                              reinterpret_cast<__ubuf__ int16_t*>(Layout::kSF.ptr() + kNumRows * sf_begin), 1,
                                              num_rows * slice_sf_k * sizeof(int16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                        if constexpr (kWriteQR) {
+                            asc_copy_ub2gm_align(qr + uint64_t(row_base) * kQLoraDim + h_begin,
+                                                 reinterpret_cast<__ubuf__ bfloat16_t*>(Layout::kInput.addr) + h_begin,
+                                                 num_rows, block_h * sizeof(bfloat16_t),
+                                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                                 uint64_t(kQLoraDim) * sizeof(bfloat16_t),
+                                                 uint64_t(kQLoraDim) * sizeof(bfloat16_t));
+                        }
                     };
-                    vf_transform<true, 0, BLOCK_K>(num_rows, eps_hi, eps_lo);
+                    vf_transform<true, 0, BLOCK_K, kWriteQR>(num_rows, eps_hi, eps_lo);
                     store_q_slice(0, BLOCK_K);
                     if (row_base == first_row)
                         set_intra_block(PIPE_MTE3, subblock_idx, kQFirstReadyEvent);
-                    vf_transform<true, BLOCK_K>(num_rows, eps_hi, eps_lo);
+                    vf_transform<true, BLOCK_K, kQLoraDim - BLOCK_K, kWriteQR>(num_rows, eps_hi, eps_lo);
                     store_q_slice(BLOCK_K, kQLoraDim - BLOCK_K);
                 } else {
                     vf_transform<false>(num_rows, eps_hi, eps_lo);
                     notify<PIPE_V, PIPE_MTE3>(kTransformDone);
                     wait<PIPE_V, PIPE_MTE3>(kTransformDone);
                     for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
-                        const uint32_t slot_idx = metadata[kNumRows + row_idx];
-                        if (slot_idx < num_slots) {
-                            const uint64_t offset_bytes = uint64_t(slot_idx / cache_block_size) * cache_page_stride_bytes +
-                                                          uint64_t(slot_idx % cache_block_size) * kKVCacheSlotBytes;
-                            copy_ub_to_gm(cache + offset_bytes, reinterpret_cast<__ubuf__ uint8_t*>(Layout::kOutput.ptr() + row_idx * kOutputStride),
-                                          1, kKVCacheSlotBytes, kKVCacheSlotBytes);
+                        auto row_ptr = reinterpret_cast<__ubuf__ uint8_t*>(Layout::kOutput.ptr() + row_idx * kOutputStride);
+                        if (num_slots != 0) {
+                            const int64_t slot = slots_is_int64
+                                ? reinterpret_cast<__ubuf__ int64_t*>(metadata)[row_idx]
+                                : int64_t(metadata[row_idx]);
+                            if (slot >= 0 and slot < int64_t(num_slots)) {
+                                const uint32_t idx = uint32_t(slot);
+                                const uint64_t offset = uint64_t(idx / cache_block_size) * cache_page_stride_bytes +
+                                                        uint64_t(idx % cache_block_size) * kKVCacheSlotBytes;
+                                copy_ub_to_gm(cache + offset, row_ptr, 1, kKVCacheSlotBytes, kKVCacheSlotBytes);
+                            }
                         }
+                        if (rows != nullptr)
+                            copy_ub_to_gm(rows + uint64_t(row_base + row_idx) * kKVCacheSlotBytes, row_ptr,
+                                          1, kKVCacheSlotBytes, kKVCacheSlotBytes);
                     }
                 }
                 notify<PIPE_MTE3, PIPE_MTE2>(kStoresDone);
@@ -966,23 +1142,92 @@ __aicore__ __forceinline__ void q_projection(
             run_transform.template operator()<true>();
         else
             run_transform.template operator()<false>();
+
+        // AIC has finished all Q GEMM stores; apply Q RoPE in place on the last 64
+        // channels of each 512-wide head. Work is globally distributed over all 64 AIVs.
+        wait_intra_block(PIPE_MTE2, subblock_idx, kQRopeReadyEvent);
+        constexpr uint32_t kQHeadDim = 512, kRopeStart = kQHeadDim - kRopeDim;  // 448
+        constexpr uint32_t kChunkRows = 128;
+        constexpr uint32_t kQRowElems = 128;  // 64 valid BF16 + 64 padding for vector load/store
+        constexpr uint32_t kQRowBytes = kQRowElems * sizeof(bfloat16_t);
+        constexpr ub_ptr<bfloat16_t> ub_q(kChunkRows, kQRowElems, 0);
+        constexpr ub_ptr<float> ub_table(kChunkRows, 2 * kRopeDim, ub_q.offset(1));
+        static_assert(ub_table.offset(1) <= UBSizeBytes);
+        constexpr uint32_t kNumAIVs = kNumAICores * 2;
+        const uint32_t aiv_id = core_idx * 2 + subblock_idx;
+        const uint32_t num_heads = SHAPE_N / kQHeadDim;
+        const uint32_t num_row_chunks = ceil_div(shape_m, kChunkRows);
+        const uint32_t total_tasks = num_row_chunks * num_heads;
+        const uint32_t tasks_per_aiv = ceil_div(total_tasks, kNumAIVs);
+        const uint32_t task_begin = aiv_id * tasks_per_aiv;
+        const uint32_t task_end = min(total_tasks, task_begin + tasks_per_aiv);
+        uint32_t loaded_row_chunk = ~uint32_t(0);
+        for (uint32_t task = task_begin; task < task_end; ++task) {
+            const uint32_t row_chunk = task / num_heads;
+            const uint32_t head_idx = task % num_heads;
+            const uint32_t row_base = row_chunk * kChunkRows;
+            const uint32_t rows_this = min(kChunkRows, shape_m - row_base);
+            if (row_chunk != loaded_row_chunk) {
+                asc_copy_gm2ub_align(ub_table.ptr(), cos + uint64_t(row_base) * kRopeDim,
+                                     rows_this, kRopeDim * sizeof(float),
+                                     0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                     kRopeDim * sizeof(float), (2 * kRopeDim) * sizeof(float));
+                asc_copy_gm2ub_align(ub_table.ptr() + kRopeDim, sin + uint64_t(row_base) * kRopeDim,
+                                     rows_this, kRopeDim * sizeof(float),
+                                     0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                     kRopeDim * sizeof(float), (2 * kRopeDim) * sizeof(float));
+                notify<PIPE_MTE2, PIPE_V>(kTransformFull);
+                wait<PIPE_MTE2, PIPE_V>(kTransformFull);
+                loaded_row_chunk = row_chunk;
+            }
+            const uint64_t head_col = uint64_t(head_idx) * kQHeadDim;
+            asc_copy_gm2ub_align(ub_q.ptr(),
+                                 q + uint64_t(row_base) * SHAPE_N + head_col + kRopeStart,
+                                 rows_this, kRopeDim * sizeof(bfloat16_t),
+                                 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                 uint64_t(SHAPE_N) * sizeof(bfloat16_t), kQRowBytes);
+            notify<PIPE_MTE2, PIPE_V>(kTransformFull);
+            wait<PIPE_MTE2, PIPE_V>(kTransformFull);
+            vf_q_rope64(ub_q.ptr(), ub_table.ptr(), uint16_t(rows_this));
+            notify<PIPE_V, PIPE_MTE3>(kTransformDone);
+            wait<PIPE_V, PIPE_MTE3>(kTransformDone);
+            asc_copy_ub2gm_align(q + uint64_t(row_base) * SHAPE_N + head_col + kRopeStart,
+                                 ub_q.ptr(), rows_this, kRopeDim * sizeof(bfloat16_t),
+                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                 uint64_t(SHAPE_N) * sizeof(bfloat16_t), kQRowBytes);
+            notify<PIPE_MTE3, PIPE_MTE2>(kStoresDone);
+            wait<PIPE_MTE3, PIPE_MTE2>(kStoresDone);
+        }
     }
 }
 
-template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock>
-__global__ __mix__(1, 2) void v41f_qkv_lora_kernel(QKVLoRAArgs) {
+template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock, bool kWriteQR, bool kInputBF16>
+__global__ __mix__(1, 2) void attn_qkv_lora_kernel(QKVLoRAArgs) {
     asc_init();
-    const auto& [x, x_sf, wa, wa_sf, qkv, wb, shape_m, x_sf_stride, eps_hi, eps_lo,
-                 qa, qa_sf, wb_sf, q, qw, kw, cos_sin, positions, slots, cache,
-                 num_slots, cache_block_size, cache_page_stride_bytes] = get_replicated_args<QKVLoRAArgs>();
+    const auto& [x, x_sf, x_bf16, wa, wa_sf, qkv, wb, shape_m, x_sf_stride, eps_hi, eps_lo,
+                 qa, qa_sf, wb_sf, q, qw, kw, cos, sin, slots, cache, rows, qr,
+                 num_slots, cache_block_size, cache_page_stride_bytes, slots_is_int64] = get_replicated_args<QKVLoRAArgs>();
+
+    if constexpr (kInputBF16) {
+        if ASCEND_IS_AIV {
+            quantize_bf16_x(x_bf16, x, x_sf, shape_m, block_idx, asc_get_sub_block_id());
+            // Ensure every AIV has written x_fp8/x_sf before any AIC reads GM.
+            asc_sync_inter_arrive(PIPE_MTE3, 4);
+            asc_sync_inter_wait(PIPE_MTE3, 4);
+            set_intra_block(PIPE_MTE3, asc_get_sub_block_id(), kXQuantReadyEvent);
+        } else {
+            wait_intra_block(PIPE_MTE2, 0, kXQuantReadyEvent);
+            wait_intra_block(PIPE_MTE2, 1, kXQuantReadyEvent);
+        }
+    }
 
     // Run QKV down projection and publish intermediate activations
     qkv_projection<BLOCK_M, kSingleMBlock>(x, wa, x_sf, wa_sf, qkv, shape_m, x_sf_stride);
 
     // Normalize Q/KV, update the cache and run Q up projection
-    q_projection<SHAPE_N, BLOCK_M, kSingleMBlock>(
-        qa, wb, qa_sf, wb_sf, q, shape_m, qkv, qw, kw, cos_sin, positions, slots, cache,
-        num_slots, cache_block_size, cache_page_stride_bytes, eps_hi, eps_lo);
+    q_projection<SHAPE_N, BLOCK_M, kSingleMBlock, kWriteQR>(
+        qa, wb, qa_sf, wb_sf, q, shape_m, qkv, qw, kw, cos, sin, slots, cache, rows, qr,
+        num_slots, cache_block_size, cache_page_stride_bytes, slots_is_int64, eps_hi, eps_lo);
 }
 
 } // namespace deep_gemm::experimental
